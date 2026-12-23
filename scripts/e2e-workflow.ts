@@ -66,11 +66,22 @@ const check = (condition: boolean, label: string, detail?: unknown): boolean => 
 
 class AbortTestError extends Error {}
 
-/** Structural assertion: records the result and aborts the run on failure. */
-const must = (condition: boolean, label: string, detail?: unknown): boolean => {
+/**
+ * Structural assertion: records the result and aborts the run on failure.
+ *
+ * Declared with an explicit assertion signature (TypeScript requires an
+ * explicit type annotation on assertion functions) so control-flow narrowing
+ * applies after a call — e.g. `must(!!checkoutData?.sessionId, ...)` narrows
+ * `checkoutData` from `T | undefined` to `T`, making the accesses that follow
+ * type-check instead of raising TS18048 "possibly undefined".
+ */
+const must: (
+  condition: boolean,
+  label: string,
+  detail?: unknown
+) => asserts condition = (condition, label, detail) => {
   const ok = check(condition, label, detail);
   if (!ok) throw new AbortTestError(label);
-  return ok;
 };
 
 interface HttpResult {
@@ -392,10 +403,15 @@ const main = async (): Promise<void> => {
       body: { requestId },
     });
     must(checkout.status === 201, 'checkout session created (201)', checkout);
+    check(
+      checkout.body.success === true,
+      'checkout response success flag is true',
+      checkout.body.success
+    );
     const checkoutData = (checkout.body as {
       data?: { sessionId?: string; checkoutUrl?: string; amount?: number };
     }).data;
-    must(!!checkoutData?.sessionId, 'session id returned');
+    must(!!checkoutData?.sessionId, 'session id returned', checkout.body);
     const sessionId = checkoutData.sessionId as string;
     check(
       typeof checkoutData.checkoutUrl === 'string' && checkoutData.checkoutUrl.includes('checkout.stripe.com'),

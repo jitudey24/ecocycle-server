@@ -31,7 +31,11 @@ const getEnvVar = (key: string, defaultValue?: string): string => {
 
 export const env: EnvConfig = {
   PORT: Number(process.env.PORT ?? 5000),
-  NODE_ENV: process.env.NODE_ENV ?? 'development',
+  // Vercel does not set NODE_ENV for serverless functions at runtime; default
+  // to production there so error responses never expose stack traces and
+  // secure cookie flags stay enabled. Local development is unchanged.
+  NODE_ENV:
+    process.env.NODE_ENV ?? (process.env.VERCEL ? 'production' : 'development'),
   MONGODB_URI: getEnvVar('MONGODB_URI'),
   DB_NAME: process.env.DB_NAME ?? 'smart_garbage_management',
   CLIENT_URL: (process.env.CLIENT_URL ?? 'http://localhost:3000')

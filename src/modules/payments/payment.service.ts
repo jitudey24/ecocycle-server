@@ -199,6 +199,19 @@ export interface CheckoutSessionResult {
   currency: string;
 }
 
+/**
+ * Strips Stripe credential material (API keys, webhook secrets) from text
+ * before it is written to server logs, so diagnostics stay useful without
+ * ever exposing secret keys.
+ */
+const redactStripeSecrets = (text: string): string =>
+  text
+    .replace(
+      /\b(?:sk|rk|pk)(?:_(?:live|test))?_[A-Za-z0-9]+/g,
+      '[REDACTED_STRIPE_KEY]'
+    )
+    .replace(/\bwhsec_[A-Za-z0-9]+/g, '[REDACTED_WEBHOOK_SECRET]');
+
 export const createStripeCheckoutSession = async (
   customerUser: AuthUser,
   requestId: string
@@ -273,7 +286,30 @@ export const createStripeCheckoutSession = async (
     },
     success_url: successUrl,
     cancel_url: cancelUrl,
+  }).catch((error: unknown) => {
+    // Never forward raw upstream errors to the client: Stripe messages can
+    // embed credential material. Log redacted, contextual diagnostics
+    // server-side and return a safe, actionable error instead.
+    const stripeError = error as {
+      type?: string;
+      code?: string;
+      message?: string;
+    };
+    console.error(
+      `[Stripe Checkout] Session creation failed for request ${reqDoc.requestNumber} ` +
+        `(type=${stripeError.type ?? 'unknown'}, code=${stripeError.code ?? 'n/a'}): ` +
+        `${redactStripeSecrets(stripeError.message ?? String(error))}`
+    );
+    throw new ApiError(
+      502,
+      'Unable to start checkout with the payment provider right now. Please try again.'
+    );
   });
+
+  console.info(
+    `[Stripe Checkout] Created session ${session.id} for request ${reqDoc.requestNumber} ` +
+      `(amount=${amountInMinorUnits} ${currency})`
+  );
 
   if (!session.url) {
     throw new ApiError(502, 'Stripe Checkout did not return a redirect URL.');

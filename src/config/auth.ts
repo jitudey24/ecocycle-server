@@ -9,6 +9,17 @@ import { ac, roles } from './permissions.js';
 export const USER_ROLES = ['customer', 'operator', 'admin'] as const;
 export type UserRole = (typeof USER_ROLES)[number];
 
+/**
+ * Production frontend origin(s) that must always be allowed by CORS and
+ * trusted by Better Auth, even when CLIENT_URL is missing or misconfigured
+ * in the deployment environment (root cause of the production
+ * "No 'Access-Control-Allow-Origin' header" error on /api/auth/sign-in/social).
+ * These are public, non-secret URLs — never credentials.
+ */
+const KNOWN_CLIENT_ORIGINS: readonly string[] = [
+  'https://ecocycle-client-two.vercel.app',
+];
+
 export const getTrustedOrigins = (): string[] => {
   const clientOrigins = env.CLIENT_URL.split(',')
     .map((origin) => origin.trim().replace(/\/+$/, ''))
@@ -17,6 +28,7 @@ export const getTrustedOrigins = (): string[] => {
   return Array.from(
     new Set([
       ...clientOrigins,
+      ...KNOWN_CLIENT_ORIGINS,
       ...(env.BETTER_AUTH_URL ? [env.BETTER_AUTH_URL] : []),
     ])
   );
@@ -157,6 +169,17 @@ const createAuthInstance = () => {
         httpOnly: true,
         sameSite: isHttps ? 'none' : 'lax',
         secure: isHttps,
+      },
+      ipAddress: {
+        // Per-IP rate limiting: Vercel injects a sanitized single-value
+        // client IP (x-vercel-forwarded-for / x-real-ip); walk those before
+        // the standard forwarded header so a multi-hop x-forwarded-for chain
+        // cannot fall back to one shared rate-limit bucket for all users.
+        ipAddressHeaders: [
+          'x-vercel-forwarded-for',
+          'x-real-ip',
+          'x-forwarded-for',
+        ],
       },
     },
   });

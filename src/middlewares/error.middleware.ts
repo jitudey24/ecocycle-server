@@ -13,13 +13,23 @@ export const errorHandler = (
     err instanceof Error ? err.message : 'Internal Server Error';
   const errors = err instanceof ApiError ? err.errors : [];
 
+  // Log unexpected failures server-side (Vercel function logs) so they stay
+  // debuggable even when the stack is withheld from the client. Expected
+  // client errors (4xx) stay out of the logs.
+  if (!(err instanceof ApiError) || err.statusCode >= 500) {
+    console.error(err);
+  }
+
+  // Ship stack traces only to local development clients — never on Vercel,
+  // even if NODE_ENV was accidentally left at "development" there.
+  const includeStack =
+    env.NODE_ENV === 'development' && !process.env.VERCEL;
+
   res.status(statusCode).json({
     success: false,
     statusCode,
     message,
     ...(errors.length > 0 ? { errors } : {}),
-    ...(env.NODE_ENV === 'development' && err instanceof Error
-      ? { stack: err.stack }
-      : {}),
+    ...(includeStack && err instanceof Error ? { stack: err.stack } : {}),
   });
 };

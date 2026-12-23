@@ -9,6 +9,7 @@ import { errorHandler } from './middlewares/error.middleware.js';
 import { notFoundHandler } from './middlewares/not-found.middleware.js';
 import { stripeWebhookHandler } from './modules/payments/payment.controller.js';
 import apiRoutes from './routes/index.js';
+import { ApiError } from './utils/ApiError.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -29,14 +30,26 @@ const ensureAppInitialized = async (): Promise<void> => {
   await initPromise;
 };
 
-app.get('/', (_req, res) => {
-  res.status(200).json({
-    success: true,
-    message: 'Smart Garbage Management API is running!',
-  });
-});
+/**
+ * Exact-match check against the trusted-origin allowlist built by
+ * getTrustedOrigins() (CLIENT_URL + known production origins +
+ * BETTER_AUTH_URL). Evaluated per request so the allowlist always reflects
+ * the current configuration; trailing slashes are normalized so both
+ * `https://app.example` and `https://app.example/` match. Never a wildcard.
+ */
+const isTrustedOrigin = (origin: string): boolean => {
+  const normalized = origin.trim().replace(/\/+$/, '');
+  return new Set(getTrustedOrigins()).has(normalized);
+};
 
-const allowedOrigins = new Set(getTrustedOrigins());
+if (process.env.VERCEL && !env.CLIENT_URL.startsWith('https://')) {
+  console.warn(
+    '[Env] CLIENT_URL is not set to the production frontend origin. CORS and ' +
+      'Better Auth trustedOrigins stay correct via KNOWN_CLIENT_ORIGINS, but ' +
+      'Stripe checkout redirect URLs will point at localhost — set CLIENT_URL ' +
+      'in the deployment environment.'
+  );
+}
 
 app.use(
   cors({
@@ -45,17 +58,41 @@ app.use(
         callback(null, true);
         return;
       }
-      const normalized = origin.trim().replace(/\/+$/, '');
-      if (allowedOrigins.has(normalized)) {
-        callback(null, true);
-        return;
-      }
-      callback(new Error(`Origin ${origin} is not allowed by CORS.`));
+      // Exact match against the trusted-origin allowlist. Untrusted origins
+      // are denied WITHOUT CORS headers (callback(null, false)) instead of
+      // throwing, which previously produced a 500 that leaked the stack
+      // trace and still left the browser with the same missing-header error.
+      callback(null, isTrustedOrigin(origin));
     },
     credentials: true,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+    // Cache preflight results for 24h so browsers stop re-sending OPTIONS.
+    maxAge: 86400,
   })
 );
+
+// CSRF guard for the cookie-authenticated /api/v1 routes. Better Auth
+// session cookies are SameSite=None (required for the cross-origin
+// frontend), so browsers attach them to cross-site "simple" requests that
+// never trigger an OPTIONS preflight. Unsafe methods from an untrusted
+// Origin are therefore rejected before any handler runs — the same
+// trustedOrigins rule Better Auth already enforces on its own routes.
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+app.use((req, _res, next) => {
+  const origin = req.headers.origin;
+  if (origin && !SAFE_METHODS.has(req.method) && !isTrustedOrigin(origin)) {
+    next(new ApiError(403, `Origin ${origin} is not allowed.`));
+    return;
+  }
+  next();
+});
+
+app.get('/', (_req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'Smart Garbage Management API is running!',
+  });
+});
 
 app.use(async (_req: Request, _res: Response, next: NextFunction) => {
   try {
