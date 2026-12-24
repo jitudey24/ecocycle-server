@@ -104,8 +104,27 @@ app.use(async (_req: Request, _res: Response, next: NextFunction) => {
 });
 
 // Mount Better Auth before body parsers (required by Better Auth).
+// The handler's promise must never be silently dropped: if Better Auth
+// throws an unexpected error (DB hiccup, malformed cookie, ...), the old
+// `void` discarded the rejection and the request was never answered — the
+// browser waited forever on /api/auth/* (e.g. get-session or the OAuth
+// callback), which shows up as a frontend spinner that never finishes.
+// Answer with a plain 500 instead so every auth call settles.
 app.all('/api/auth/*splat', (req, res) => {
-  void toNodeHandler(getAuth())(req, res);
+  void toNodeHandler(getAuth())(req, res).catch((error: unknown) => {
+    console.error('[Auth] Better Auth handler failed:', error);
+    if (res.headersSent || res.writableEnded) {
+      return;
+    }
+    res.statusCode = 500;
+    res.setHeader('content-type', 'application/json; charset=utf-8');
+    res.end(
+      JSON.stringify({
+        success: false,
+        message: 'Authentication request failed. Please try again.',
+      })
+    );
+  });
 });
 
 // Stripe webhook requires the raw unparsed request Buffer to verify Stripe-Signature.
