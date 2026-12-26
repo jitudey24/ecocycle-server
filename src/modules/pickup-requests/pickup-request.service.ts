@@ -9,16 +9,14 @@ import {
 } from '../../utils/pagination.js';
 import { requireActiveAreaSnapshot } from '../areas/area.service.js';
 import { getCategoriesCollection } from '../categories/category.model.js';
+import { getPaymentsCollection } from '../payments/payment.model.js';
 import {
   notifyManySafely,
   notifySafely,
   type CreateNotificationInput,
 } from '../notifications/notification.service.js';
 import { getUsersCollection } from '../operators/operator.model.js';
-import {
-  completeOperatorRecyclingRequest,
-  getRecyclingRecordsForRequest,
-} from '../recycling/recycling.service.js';
+import { getRecyclingRecordsForRequest } from '../recycling/recycling.service.js';
 import {
   AssignedOperatorSnapshot,
   FinalFeeBreakdownItem,
@@ -1327,23 +1325,114 @@ export const confirmOperatorFinalFee = async (
 /**
  * Operator "Mark as Completed" action for an assigned pickup request.
  *
- * Delegates to completeOperatorRecyclingRequest() so every completion path
- * shares a single set of rules:
- *  - only the assigned operator may complete the request (403 otherwise),
- *  - the payment must be Stripe-verified (paymentStatus PAID + verified
- *    payment record) while payment status stays separate from pickup status,
- *  - all recycling categories must be processed first,
- *  - an atomic PAID -> COMPLETED transition prevents duplicate or invalid
- *    status changes and persists completedAt + completedBy (operator ID).
+ * Collection completion and recycling processing are separate workflows.
+ * A request can be marked COMPLETED after its Stripe payment is verified;
+ * pending recycling records remain available in the recycling workflow.
  */
 export const completeOperatorPickupRequest = async (
   operatorUser: AuthUser,
   requestId: string
 ): Promise<PickupRequestDTO> => {
-  const detail = await completeOperatorRecyclingRequest(
-    operatorUser,
-    requestId
+  const objectId = parseObjectId(requestId, 'pickup request ID');
+  const requestsCol = getPickupRequestsCollection();
+  const existing = await requestsCol.findOne({ _id: objectId });
+
+  if (!existing) {
+    throw new ApiError(404, 'Pickup request not found.');
+  }
+
+  verifyOperatorOwnership(existing, operatorUser.id);
+
+  if (existing.status === 'COMPLETED') {
+    throw new ApiError(
+      409,
+      'This collection request has already been marked as completed.'
+    );
+  }
+
+  if (existing.paymentStatus !== 'PAID' || existing.status !== 'PAID') {
+    throw new ApiError(
+      400,
+      'Only collection requests with a verified PAID status can be marked as completed.'
+    );
+  }
+
+  // Never trust the request's paymentStatus alone. Confirm the successful
+  // Stripe webhook created a verified local payment record for this request.
+  const verifiedPayment = await getPaymentsCollection().findOne({
+    requestId: objectId.toHexString(),
+    status: 'PAID',
+    verified: true,
+  });
+
+  if (!verifiedPayment) {
+    throw new ApiError(
+      400,
+      'Verified Stripe payment record not found. Completion requires a verified payment.'
+    );
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const timelineEntry: PickupRequestTimelineEntry = {
+    action: 'COMPLETED',
+    actorId: operatorUser.id,
+    actorName: operatorUser.name,
+    actorRole: 'operator',
+    note: 'Waste collection marked as completed after verified customer payment. Recycling processing is tracked separately.',
+    timestamp: nowIso,
+  };
+
+  const operatorIds: Array<string | ObjectId> = [operatorUser.id];
+  if (ObjectId.isValid(operatorUser.id)) {
+    operatorIds.push(new ObjectId(operatorUser.id));
+  }
+
+  // Re-check assignment and status in the atomic update to prevent a
+  // reassignment or duplicate completion race between read and write.
+  const completedDoc = await requestsCol.findOneAndUpdate(
+    {
+      _id: objectId,
+      paymentStatus: 'PAID',
+      status: 'PAID',
+      $or: [
+        { operatorId: { $in: operatorIds } },
+        { 'assignedOperator.id': operatorUser.id },
+      ],
+    },
+    {
+      $set: {
+        status: 'COMPLETED',
+        completedAt: nowIso,
+        completedBy: {
+          id: operatorUser.id,
+          name: operatorUser.name,
+          email: operatorUser.email,
+        },
+        updatedAt: now,
+      },
+      $push: { timeline: timelineEntry },
+    },
+    { returnDocument: 'after' }
   );
 
-  return detail.request;
+  if (!completedDoc) {
+    throw new ApiError(
+      409,
+      'This collection request was reassigned, already completed, or is no longer eligible.'
+    );
+  }
+
+  await notifySafely({
+    userId: existing.customerId,
+    recipientRole: 'customer',
+    type: 'REQUEST_COMPLETED',
+    title: 'Waste Collection Completed',
+    message: `Your waste collection request ${existing.requestNumber} has been marked as completed. Recycling processing is tracked separately.`,
+    relatedRequestId: objectId.toHexString(),
+    requestNumber: existing.requestNumber,
+    eventKey: `REQUEST_COMPLETED:${objectId.toHexString()}:${existing.customerId}`,
+  });
+
+  return toPickupRequestDTO(completedDoc);
 };

@@ -22,12 +22,12 @@
  *       secret — signature verification and all handler logic are genuine.)
  *   8.  Payment status PAID + paidAt; pickup request stays separate but
  *       mirrors PAID + paidAt after webhook verification
- *   9.  Operator sees paid requests (incl. new paymentStatus filter) and
- *       request details; completion before recycling processing refused (400)
- *   10. Operator processes recycling, then Mark as Completed succeeds:
- *       status COMPLETED + completedAt + completedBy (operator ID)
- *   11. Duplicate completion refused (400)
- *   12. Customer sees Paid and Completed as separate statuses
+ *   9.  Operator sees paid requests and request details; completion remains
+ *       blocked until the Stripe webhook verifies the payment.
+ *   10. Assigned operator marks collection COMPLETED while recycling is still
+ *       pending; recycling can then be processed independently.
+ *   11. Duplicate completion is refused and customer sees Paid and Completed
+ *       as separate statuses
  *   13. Admin views all payment + pickup statuses; RBAC negatives on the
  *       new /admin/payments endpoint; invalid filters rejected (400)
  *
@@ -630,24 +630,9 @@ const main = async (): Promise<void> => {
     const opRecyclingList = await operator1.request('GET', '/api/v1/operator/recycling?status=PAID');
     check(opRecyclingList.status === 200, 'operator recycling list shows paid requests (200)', opRecyclingList.status);
 
-    // Completion before recycling processing is refused with a clear message.
-    const completeBeforeRecycling = await operator1.request(
-      'PATCH',
-      `/api/v1/operator/requests/${requestId}/complete`
-    );
-    check(
-      completeBeforeRecycling.status === 400,
-      'completion refused while recycling pending (400)',
-      completeBeforeRecycling.status
-    );
-    check(
-      String((completeBeforeRecycling.body as { message?: string }).message ?? '').includes('recycling'),
-      'pending-recycling message explains the guard',
-      (completeBeforeRecycling.body as { message?: string }).message
-    );
-
-    // Authorization is re-checked against the paid request: only the
-    // assigned operator may complete it, never another operator or an admin.
+    // Collection completion is independent from recycling processing.
+    // Payment has been verified by the signed Stripe webhook, so the assigned
+    // operator can complete the collection even while recycling is pending.
     const completePaidByOp2 = await operator2.request(
       'PATCH',
       `/api/v1/operator/requests/${requestId}/complete`
@@ -668,20 +653,12 @@ const main = async (): Promise<void> => {
       completePaidByAdmin.status
     );
 
-    // -- Step 11: process recycling, then Mark as Completed ----------------
-    console.log('\n[11] Operator processes recycling and marks completed');
-    const processCategory = await operator1.request(
-      'POST',
-      `/api/v1/operator/recycling/${requestId}/categories/${categoryId}`,
-      { body: { recycledWeightKg: 3, nonRecycledWeightKg: 1, notes: 'E2E processing' } }
-    );
-    must(processCategory.status === 200, 'recycling category processed (200)', processCategory);
-
+    console.log('\\n[11] Operator completes collection while recycling is pending');
     const complete = await operator1.request(
       'PATCH',
       `/api/v1/operator/requests/${requestId}/complete`
     );
-    must(complete.status === 200, 'Mark as Completed succeeds (200)', complete);
+    must(complete.status === 200, 'Mark as Completed succeeds with pending recycling (200)', complete);
     const completedReq = (complete.body as { data?: { request?: Record<string, unknown> } })
       .data?.request;
     check(completedReq?.status === 'COMPLETED', 'status COMPLETED', completedReq?.status);
@@ -690,7 +667,7 @@ const main = async (): Promise<void> => {
       (completedReq?.completedBy as { id?: string } | undefined)?.id === op1Id,
       'completedBy contains operator ID'
     );
-    check(completedReq?.paymentStatus === 'PAID', 'paymentStatus still PAID (separate from pickup status)');
+    check(completedReq?.paymentStatus === 'PAID', 'paymentStatus remains PAID');
 
     const completedDoc = await db
       .collection('pickup_requests')
@@ -702,6 +679,33 @@ const main = async (): Promise<void> => {
       'MongoDB completedBy.operator ID saved'
     );
     check(completedDoc?.paymentStatus === 'PAID', 'MongoDB paymentStatus remains PAID');
+
+    // Recycling remains available after collection completion.
+    const completedRecyclingList = await operator1.request(
+      'GET',
+      '/api/v1/operator/recycling?status=COMPLETED'
+    );
+    check(
+      completedRecyclingList.status === 200,
+      'completed collection remains visible in recycling workflow (200)',
+      completedRecyclingList.status
+    );
+
+    const processCategory = await operator1.request(
+      'POST',
+      `/api/v1/operator/recycling/${requestId}/categories/${categoryId}`,
+      { body: { recycledWeightKg: 3, nonRecycledWeightKg: 1, notes: 'E2E processing after collection completion' } }
+    );
+    must(processCategory.status === 200, 'recycling category can be processed after collection completion (200)', processCategory);
+
+    const requestAfterRecycling = await db
+      .collection('pickup_requests')
+      .findOne({ _id: new ObjectId(requestId) });
+    check(
+      requestAfterRecycling?.status === 'COMPLETED',
+      'recycling processing does not change completed collection status',
+      requestAfterRecycling?.status
+    );
 
     // Duplicate completion is prevented.
     const duplicateComplete = await operator1.request(
