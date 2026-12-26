@@ -1383,11 +1383,6 @@ export const completeOperatorPickupRequest = async (
     timestamp: nowIso,
   };
 
-  const operatorIds: Array<string | ObjectId> = [operatorUser.id];
-  if (ObjectId.isValid(operatorUser.id)) {
-    operatorIds.push(new ObjectId(operatorUser.id));
-  }
-
   // Re-check assignment and status in the atomic update to prevent a
   // reassignment or duplicate completion race between read and write.
   const completedDoc = await requestsCol.findOneAndUpdate(
@@ -1396,7 +1391,7 @@ export const completeOperatorPickupRequest = async (
       paymentStatus: 'PAID',
       status: 'PAID',
       $or: [
-        { operatorId: { $in: operatorIds } },
+        { operatorId: operatorUser.id },
         { 'assignedOperator.id': operatorUser.id },
       ],
     },
