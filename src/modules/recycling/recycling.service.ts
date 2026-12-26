@@ -12,6 +12,7 @@ import {
   getPickupRequestsCollection,
   PickupRequestDocument,
   PickupRequestDTO,
+  PickupRequestStatus,
   PickupRequestTimelineEntry,
   toPickupRequestDTO,
 } from '../pickup-requests/pickup-request.model.js';
@@ -31,6 +32,19 @@ import {
 } from './recycling.validation.js';
 
 const ELIGIBLE_RECYCLING_STATUSES = ['PAID', 'COMPLETED'] as const;
+
+/**
+ * Pickup statuses from which an assigned operator may mark a request COMPLETED.
+ *
+ * The Stripe webhook mirrors a verified payment onto the pickup status
+ * (paymentStatus PAID + status PAID), so PAID is the only eligible collection
+ * status at completion time — the request has been collected, the final fee
+ * confirmed and the payment verified. Every other status (REQUESTED,
+ * APPROVED, ASSIGNED, SCHEDULED, COLLECTED, AWAITING_PAYMENT, RECYCLING,
+ * CANCELLED, REJECTED) is rejected with a meaningful 400, while COMPLETED is
+ * rejected up-front as a duplicate completion.
+ */
+const COMPLETION_ELIGIBLE_STATUSES: PickupRequestStatus[] = ['PAID'];
 
 let indexesEnsured = false;
 
@@ -609,6 +623,16 @@ export const completeOperatorRecyclingRequest = async (
   }
 
   verifyOperatorOwnership(existing, operatorUser.id);
+
+  // Payment gate first: completion is only ever allowed once the customer has
+  // actually paid (paymentStatus PAID + Stripe-verified payment record below).
+  if (existing.paymentStatus !== 'PAID') {
+    throw new ApiError(
+      400,
+      `Only paid collection requests can be marked as completed. Current payment status is "${existing.paymentStatus}".`
+    );
+  }
+
   await verifyPaidForRecycling(existing);
 
   if (existing.status === 'COMPLETED') {
@@ -618,10 +642,10 @@ export const completeOperatorRecyclingRequest = async (
     );
   }
 
-  if (existing.status !== 'PAID') {
+  if (!COMPLETION_ELIGIBLE_STATUSES.includes(existing.status)) {
     throw new ApiError(
       400,
-      `Cannot complete request with status "${existing.status}".`
+      `Cannot complete request with status "${existing.status}". Only requests with status ${COMPLETION_ELIGIBLE_STATUSES.join(' or ')} can be marked as completed.`
     );
   }
 
@@ -686,7 +710,7 @@ export const completeOperatorRecyclingRequest = async (
     {
       _id: objectId,
       paymentStatus: 'PAID',
-      status: 'PAID',
+      status: { $in: COMPLETION_ELIGIBLE_STATUSES },
     },
     {
       $set: {

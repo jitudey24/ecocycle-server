@@ -10,7 +10,8 @@
  *   3.  Admin approves + assigns an operator (RBAC negatives included)
  *   4.  Operator schedules, records collection, confirms the final fee
  *   5.  "Mark as Completed" refused before verified payment (400) and by
- *       non-assigned operators / wrong roles (403)
+ *       non-assigned operators / wrong roles — customer AND admin (403)
+ *       because the route is operator-only
  *   6.  Customer opens a Stripe Checkout session (test mode)
  *   7.  The hosted Checkout settles (payment_status: "paid") and Stripe
  *       delivers a signed checkout.session.completed event to the endpoint:
@@ -397,6 +398,16 @@ const main = async (): Promise<void> => {
     );
     check(customerComplete.status === 403, 'customer cannot mark completed (403)', customerComplete.status);
 
+    const adminComplete = await admin.request(
+      'PATCH',
+      `/api/v1/operator/requests/${requestId}/complete`
+    );
+    check(
+      adminComplete.status === 403,
+      'admin cannot mark completed on the operator route (403)',
+      adminComplete.status
+    );
+
     // -- Step 6: Stripe checkout -------------------------------------------
     console.log('\n[6] Customer opens Stripe Checkout session');
     const checkout = await customer.request('POST', '/api/v1/payments/create-checkout-session', {
@@ -633,6 +644,28 @@ const main = async (): Promise<void> => {
       String((completeBeforeRecycling.body as { message?: string }).message ?? '').includes('recycling'),
       'pending-recycling message explains the guard',
       (completeBeforeRecycling.body as { message?: string }).message
+    );
+
+    // Authorization is re-checked against the paid request: only the
+    // assigned operator may complete it, never another operator or an admin.
+    const completePaidByOp2 = await operator2.request(
+      'PATCH',
+      `/api/v1/operator/requests/${requestId}/complete`
+    );
+    check(
+      completePaidByOp2.status === 403,
+      'unassigned operator cannot complete a paid request (403)',
+      completePaidByOp2.status
+    );
+
+    const completePaidByAdmin = await admin.request(
+      'PATCH',
+      `/api/v1/operator/requests/${requestId}/complete`
+    );
+    check(
+      completePaidByAdmin.status === 403,
+      'admin cannot complete a paid request on the operator route (403)',
+      completePaidByAdmin.status
     );
 
     // -- Step 11: process recycling, then Mark as Completed ----------------
